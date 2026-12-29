@@ -12,7 +12,7 @@ check discovery → target qualification → per-target observation
 
 ## Modules
 
-- `src/git.ts` uses `git` argument arrays without a shell. It validates revisions, parses NUL-delimited paths, includes untracked files for the default selection, and extracts zero-context hunk ranges. Read commands suppress hooks, filesystem monitors, external diff/text conversion, and configured content drivers.
+- `src/git.ts` validates revisions, parses NUL-delimited paths, includes untracked files for the default selection, and extracts zero-context hunk ranges using literal per-file pathspecs. `src/git-command.ts` supplies the shared argument-array, no-shell boundary for all static Git reads, including immutable workspace and test-map binding checks. It suppresses hooks, filesystem monitors, external diff/text conversion, and configured content drivers, refreshing bounded driver discovery (including linked-worktree config) before each operation. Timed-out, failed-to-start, and truncated reads fail closed. Unborn repositories derive their empty-tree object from Git rather than assuming SHA-1.
 - `src/adapters/` contains the small `LanguageAdapter` boundary. JavaScript/TypeScript use `@babel/parser`. Python sends source text to `python -I -S` and the standard `ast` module; it does not import repository modules. Built-in adapters retain line-numbered call sites so reports can show structural call references that intersect changed lines.
 - `src/graph.ts` resolves only local, statically identifiable imports. It builds reverse dependencies for impact estimates and broad test-like relationship discovery. Test-like path heuristics do not establish runnable identity.
 - `src/resolution.ts` adds a fail-closed metadata layer for non-relative JavaScript/TypeScript imports. It reads bounded JSON/JSONC only, supports a narrow subset of compiler `paths` and package self-exports, retains inspectable graph evidence for successful edges, and never invokes a compiler, package manager, or repository resolver.
@@ -21,6 +21,8 @@ check discovery → target qualification → per-target observation
 - `src/evidence.ts` applies the documented status model and calculates a transparent review-priority score. Evidence items include their source, confidence, and limitations.
 - `src/report/` renders terminal, self-contained HTML, and bounded GitHub job-summary reports from the same typed report object. The GitHub renderer is a presentation projection only and cannot add evidence.
 - `src/analyze.ts` orchestrates the pipeline and exposes the public API.
+
+Before diff extraction, `src/git.ts` validates a bounded NUL-delimited index inventory, including merge stages and cached-stat flags. Unresolved merges and `assume-unchanged`/`skip-worktree` entries abort all selection modes rather than allowing Git to hide inputs consumed by filesystem-backed analysis. The index is never rewritten. On POSIX, a timeout waits through the one-second TERM-to-KILL grace period even if the parent closes first, so descendants with redirected output cannot cancel process-group escalation. Windows retains its separate `taskkill /T /F` completion boundary.
 
 ## Design decisions
 
@@ -40,6 +42,12 @@ Test files are programs. Package scripts are shell programs. Automatically runni
 
 A path under `tests/` can be a fixture or setup module, and a successful runner process can execute zero tests. ProofDiff therefore keeps three reviewable layers: static test-like relationship, runner-qualified target identity, and runner-native per-target observation. Only a positive non-skipped observation for the exact qualified path can strengthen evidence. In a batch, observations are joined by normalized target identity so one file's tests cannot lend evidence to another.
 
+### Submodule boundaries
+
+Raw NUL-delimited Git diff records retain old/new file modes so mode `160000` on either side identifies a gitlink change. `--ignore-submodules=dirty` preserves pointer visibility without nested dirty-content inspection; `--submodule=short` prevents repository configuration from expanding nested patches. Gitlinks are excluded from the source inventory and changed-path resolution candidates. Their synthetic Git patch lines never become source hunks, line counts, symbols, or coverage. Assessment and explanation stop at metadata-only unknown evidence even when root checks pass or a test map declares related targets.
+
+Python discovery excludes indexed and changed submodule boundaries, as well as embedded `.git` repositories. Superproject static analysis can proceed without initializing a submodule. Immutable execution fails closed when indexed submodules exist, since checked-out nested inputs are not bound to the selected superproject snapshot. Working-tree execution remains an explicit opt-in. Repository dirty status observes pointer movement but deliberately excludes nested content-only dirtiness; reports state that scope.
+
 ### Small adapter interface
 
 An adapter identifies symbols, imports, calls, diagnostics, and its confidence. Repository traversal, evidence, reporting, and Git behavior remain language-independent. This is enough for the current three languages without predicting every future parser's needs.
@@ -52,6 +60,8 @@ Every report is derived during one run and can be serialized as JSON or HTML. Th
 
 - Files larger than 1 MB and binary files are not parsed.
 - At most 5,000 repository files are structurally analyzed per run.
+- Source parsing runs concurrently, but analyses and diagnostics are collected in inventory order rather than completion order.
+- Git stdout/stderr is capped at 8 MB per ordinary read, driver-name discovery at 64 KB, ignored-workspace inventory at 512 KB, and test-map snapshot reads at 256 KiB plus one byte. A reached output cap aborts analysis rather than parsing a partial record. Git reads have a 30-second timeout.
 - The displayed/risk-scored reverse-impact list is capped at 250 files per changed file; test-like relationship and qualification traversal is separately bounded by the 5,000-file analyzed inventory.
 - Static module metadata is capped at 256 KB per file, 64 compiler files, 256 package files, 32 ancestor directories, 8 inherited-config levels, 128 path keys, 8 targets per key, 32 custom conditions, 64 candidates per import, 8 export-condition levels, 64 visited export branches, 50,000 non-relative import observations, 10,000 retained resolution records, and 100 emitted resolution diagnostics. A reached bound creates no edge.
 - Check stdout/stderr defaults to 256 KB, runner observations are separately capped at 64 KB, and check duration defaults to 120 seconds.

@@ -1,74 +1,7 @@
 import path from "node:path";
-import { runProcess, safeExecutablePath } from "./process.js";
+import { GitError, runGit as gitResult } from "./git-command.js";
 import { compareCodeUnits, isLikelyBinaryFile, languageForPath, normalizeRepoPath, readUtf8File, resolveRepositoryPath, unique } from "./util.js";
-const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-export class GitError extends Error {
-    name = "GitError";
-}
-export function gitNullDevice(platform = process.platform) {
-    return platform === "win32" ? "NUL" : "/dev/null";
-}
-function gitEnvironment() {
-    const env = {
-        PATH: safeExecutablePath(),
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: gitNullDevice(),
-        GIT_ATTR_NOSYSTEM: "1",
-        GIT_NO_REPLACE_OBJECTS: "1",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_PAGER: "cat",
-        GIT_OPTIONAL_LOCKS: "0",
-        LC_ALL: "C",
-    };
-    for (const key of ["SystemRoot", "WINDIR", "TMPDIR", "TMP", "TEMP"]) {
-        if (process.env[key] !== undefined)
-            env[key] = process.env[key];
-    }
-    return env;
-}
-const driverOverrideCache = new Map();
-async function rawGitResult(root, args, driverOverrides = []) {
-    return await runProcess("git", [
-        "--no-pager",
-        "-c", "core.quotepath=false",
-        "-c", "core.fsmonitor=false",
-        "-c", `core.hooksPath=${gitNullDevice()}`,
-        "-c", "diff.external=",
-        "-c", "attr.tree=refs/proofdiff/no-attributes",
-        ...driverOverrides,
-        ...args,
-    ], {
-        cwd: root,
-        timeoutMs: 30_000,
-        maxOutputBytes: 8_000_000,
-        env: gitEnvironment(),
-    });
-}
-async function configuredDriverOverrides(root) {
-    const cached = driverOverrideCache.get(root);
-    if (cached)
-        return cached;
-    const result = await rawGitResult(root, ["config", "--local", "--includes", "--name-only", "--get-regexp", "^(filter|diff)\\..*\\.(clean|smudge|process|required|command|textconv)$"]);
-    const prefixes = new Set();
-    for (const key of result.stdout.split("\n").map((value) => value.trim()).filter(Boolean)) {
-        const match = key.match(/^((?:filter|diff)\..+)\.(?:clean|smudge|process|required|command|textconv)$/i);
-        if (match?.[1])
-            prefixes.add(match[1]);
-    }
-    const overrides = [];
-    for (const prefix of prefixes) {
-        const properties = prefix.toLowerCase().startsWith("filter.")
-            ? ["clean", "smudge", "process", "required"]
-            : ["command", "textconv"];
-        for (const property of properties)
-            overrides.push("-c", `${prefix}.${property}=${property === "required" ? "false" : ""}`);
-    }
-    driverOverrideCache.set(root, overrides);
-    return overrides;
-}
-async function gitResult(root, args) {
-    return await rawGitResult(root, args, await configuredDriverOverrides(root));
-}
+export { GitError, gitNullDevice } from "./git-command.js";
 async function git(root, args, allowFailure = false) {
     const result = await gitResult(root, args);
     if (!allowFailure && result.exitCode !== 0) {
@@ -76,6 +9,35 @@ async function git(root, args, allowFailure = false) {
         throw new GitError(message);
     }
     return result.stdout;
+}
+/** Git's cached stat flags must not hide inputs that filesystem-backed analysis reads. */
+async function assertInspectableIndex(root) {
+    const output = await git(root, ["ls-files", "--stage", "-v", "-z"]);
+    const conflicts = [];
+    const hidden = [];
+    if (output !== "" && !output.endsWith("\0"))
+        throw new GitError("Incomplete Git index inventory; cannot establish evidence.");
+    for (const record of output.split("\0").filter(Boolean)) {
+        // Parse only the fixed prefix; paths may contain tabs, newlines, and literal backslashes.
+        const entry = record.match(/^([A-Za-z?]) [0-7]{6} (?:[0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t([\s\S]+)$/);
+        if (!entry)
+            throw new GitError("Unrecognized Git index record; cannot establish evidence.");
+        const [, tag, stage, file] = entry;
+        if (stage !== "0")
+            conflicts.push(file);
+        if (tag === "S" || tag !== tag.toUpperCase())
+            hidden.push(file);
+    }
+    const detail = (files) => {
+        const paths = unique(files);
+        return `${paths.slice(0, 5).map((file) => JSON.stringify(file)).join(", ")}${paths.length > 5 ? `, and ${paths.length - 5} more` : ""}`;
+    };
+    if (conflicts.length > 0) {
+        throw new GitError(`The Git index contains unresolved merge stages: ${detail(conflicts)}. Resolve and stage the conflicts (or abort the merge) before analysis; combined conflict diffs cannot establish a single source snapshot.`);
+    }
+    if (hidden.length > 0) {
+        throw new GitError(`The Git index contains assume-unchanged or skip-worktree entries: ${detail(hidden)}. Those flags can hide changed or missing filesystem inputs. Use a full checkout (git sparse-checkout disable for sparse checkouts), or clear the flags with git update-index --no-assume-unchanged --no-skip-worktree -- <path>, then retry. ProofDiff does not modify the index.`);
+    }
 }
 export async function findRepository(value) {
     const candidate = await resolveRepositoryPath(value);
@@ -121,6 +83,14 @@ export async function diffTargetCommit(root, selection) {
     }
     return null;
 }
+async function emptyTree(root) {
+    const result = await gitResult(root, ["hash-object", "-t", "tree", "--stdin"], { stdin: "" });
+    const object = result.stdout.trim();
+    if (result.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(object)) {
+        throw new GitError("Could not resolve the empty tree for this repository object format.");
+    }
+    return object;
+}
 export async function selectDiff(root, options) {
     const selected = Number(options.base !== undefined) + Number(options.range !== undefined) + Number(options.staged === true);
     if (selected > 1)
@@ -148,27 +118,36 @@ export async function selectDiff(root, options) {
         };
     }
     if (options.staged === true) {
-        const args = (await hasHead(root)) ? ["--cached"] : ["--cached", EMPTY_TREE];
+        const args = (await hasHead(root)) ? ["--cached"] : ["--cached", await emptyTree(root)];
         return { selection: { mode: "staged", description: "staged changes" }, args };
     }
-    const args = (await hasHead(root)) ? ["HEAD"] : [EMPTY_TREE];
+    const args = (await hasHead(root)) ? ["HEAD"] : [await emptyTree(root)];
     return { selection: { mode: "working-tree", description: "working tree vs HEAD" }, args };
 }
-function parseNameStatus(raw) {
+function parseRawStatus(raw) {
     const fields = raw.split("\0");
     if (fields.at(-1) === "")
         fields.pop();
     const entries = [];
     for (let index = 0; index < fields.length;) {
-        const status = fields[index++] ?? "";
+        const header = fields[index++] ?? "";
+        const match = header.match(/^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40,64} [0-9a-f]{40,64} ([ACDMRTUXB][0-9]*)$/);
+        if (!match)
+            throw new GitError("Unrecognized raw Git diff record; cannot establish complete evidence.");
+        const status = match[3];
+        const kind = match[1] === "160000" || match[2] === "160000" ? { submodule: true } : {};
         if (/^[RC]/.test(status)) {
             const previousPath = fields[index++] ?? "";
             const currentPath = fields[index++] ?? "";
-            entries.push({ status, path: normalizeRepoPath(currentPath), previousPath: normalizeRepoPath(previousPath) });
+            if (!previousPath || !currentPath)
+                throw new GitError("Incomplete renamed Git path record.");
+            entries.push({ status, path: normalizeRepoPath(currentPath), previousPath: normalizeRepoPath(previousPath), ...kind });
         }
         else {
             const currentPath = fields[index++] ?? "";
-            entries.push({ status, path: normalizeRepoPath(currentPath) });
+            if (!currentPath)
+                throw new GitError("Incomplete Git path record.");
+            entries.push({ status, path: normalizeRepoPath(currentPath), ...kind });
         }
     }
     return entries.filter((entry) => entry.path.length > 0);
@@ -243,8 +222,10 @@ function changeKind(status) {
     }
 }
 export async function changedFiles(root, diffArgs, includeUntracked, knownUntracked) {
-    const safeDiffOptions = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
-    const status = parseNameStatus(await git(root, ["diff", ...safeDiffOptions, "--name-status", "-z", "--find-renames", ...diffArgs, "--"]));
+    await assertInspectableIndex(root);
+    // Observe gitlink identities without asking Git to inspect nested dirty contents.
+    const safeDiffOptions = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short"];
+    const status = parseRawStatus(await git(root, ["diff", ...safeDiffOptions, "--raw", "--no-abbrev", "-z", "--find-renames", ...diffArgs, "--"]));
     const stats = parseNumstat(await git(root, ["diff", ...safeDiffOptions, "--numstat", "-z", "--find-renames", ...diffArgs, "--"]));
     if (includeUntracked) {
         const untracked = knownUntracked ?? await listUntrackedFiles(root);
@@ -253,6 +234,12 @@ export async function changedFiles(root, diffArgs, includeUntracked, knownUntrac
     }
     const files = [];
     for (const entry of status) {
+        if (entry.submodule) {
+            files.push({ path: entry.path, ...(entry.previousPath === undefined ? {} : { previousPath: entry.previousPath }),
+                submodule: true, change: changeKind(entry.status), language: "unknown", additions: 0, deletions: 0,
+                binary: false, hunks: [], deletedSymbolHints: [] });
+            continue;
+        }
         const isUntracked = includeUntracked && !(stats.has(entry.path));
         let patch = "";
         let metric = stats.get(entry.path);
@@ -266,7 +253,7 @@ export async function changedFiles(root, diffArgs, includeUntracked, knownUntrac
         }
         else {
             const pathspec = entry.previousPath === undefined ? [entry.path] : [entry.previousPath, entry.path];
-            patch = await git(root, ["diff", ...safeDiffOptions, "--unified=0", "--find-renames", ...diffArgs, "--", ...pathspec], true);
+            patch = await git(root, ["diff", ...safeDiffOptions, "--unified=0", "--find-renames", ...diffArgs, "--", ...pathspec.map((file) => `:(literal)${file}`)]);
         }
         files.push({
             path: entry.path,
@@ -289,19 +276,25 @@ export async function listUntrackedFiles(root) {
         .map(normalizeRepoPath)
         .sort();
 }
+export async function listSubmodulePaths(root) {
+    const records = (await git(root, ["ls-files", "--stage", "-z"])).split("\0");
+    return unique(records.filter((record) => record.startsWith("160000 ")).map((record) => normalizeRepoPath(record.slice(record.indexOf("\t") + 1)))).sort();
+}
 export async function listRepositoryFiles(root, limit = 5_000) {
     const result = await gitResult(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
     if (result.exitCode !== 0) {
         const message = result.stderr.trim() || result.error || `git exited with ${String(result.exitCode)}`;
         throw new GitError(message);
     }
-    const files = unique(result.stdout.split("\0").filter(Boolean).map(normalizeRepoPath)).sort();
-    return { files: files.slice(0, limit), truncated: result.truncated || files.length > limit };
+    const submodules = await listSubmodulePaths(root);
+    const links = new Set(submodules);
+    const files = unique(result.stdout.split("\0").filter(Boolean).map(normalizeRepoPath)).filter((file) => !links.has(file)).sort();
+    return { files: files.slice(0, limit), truncated: result.truncated || files.length > limit, submodules };
 }
 export async function repositoryInfo(root) {
     const head = (await hasHead(root)) ? (await git(root, ["rev-parse", "--short=12", "HEAD"])).trim() : null;
     const branchRaw = (await git(root, ["symbolic-ref", "--short", "HEAD"], true)).trim();
-    const dirty = (await git(root, ["status", "--porcelain=v1", "--ignore-submodules=all"])).length > 0;
+    const dirty = (await git(root, ["status", "--porcelain=v1", "--ignore-submodules=dirty"])).length > 0;
     return {
         root,
         name: path.basename(root),
